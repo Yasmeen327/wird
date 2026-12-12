@@ -4,8 +4,9 @@ A mobile-first, installable web app for memorizing the Quran.
 
 ## Put it on your phone
 
-1. Upload this folder as it is to any static host that serves HTTPS
-   (Netlify, Cloudflare Pages, GitHub Pages, Vercel).
+1. Upload every file in this folder (there are no subfolders) to any static host that
+   serves HTTPS (GitHub Pages, Netlify, Cloudflare Pages). All 14 files are needed:
+   without the icon files the app cannot be installed.
 2. Open the address on your phone and choose "Add to Home Screen".
 3. On first open it downloads the Uthmani text once (about 2 MB) and keeps it
    on the device. Audio is downloaded per ayah as you study and kept for offline use.
@@ -24,4 +25,4 @@ http://localhost:8000.
 ## Your data
 
 Progress is stored on the device only. Use Settings, Backup to export or import.
-After changing any app file, raise the version in `sw.js` (`wird-shell-v1`) so phones pick it up.
+When online, the app always loads the newest uploaded files.

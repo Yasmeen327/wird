@@ -50,7 +50,7 @@ const idb = (() => {
 
 const DEFAULTS = () => ({ v: 1, cards: {}, days: {}, saved: [], labels: ['patience', 'worry', 'gratitude'], known: {}, anchor: null, ds: null,
   recite: {}, best: 0, lastTest: null, setup: false, kspread: 0,
-  settings: { theme: 'system', reciter: 'husary', repeat: 3, mode: 'deadline', goalUnit: 'ayahs', goalN: 10, ramFactor: 1.5, reviewCap: 60, chunkNew: 3, prefetch: true } });
+  settings: { theme: 'system', reciter: 'husary', repeat: 3, mode: 'deadline', goalUnit: 'ayahs', goalN: 10, ramFactor: 1.5, reviewCap: 60, block: 10, prefetch: true } });
 let S = null, Q = null, TODAY = dkey(new Date()), ORDER = null, textVerified = null;
 
 async function loadState() {
@@ -110,32 +110,36 @@ async function audioResponse(i) {
 }
 const player = {
   el: new Audio(), token: 0, blob: null, btn: null, wake: null,
-  async play(i, times, onCount, btn) {
-    this.stop(); const tk = ++this.token; this.btn = btn; setBtn(btn, true);
+  async play(ids, times, onCount, btn, onAyah) {
+    ids = [].concat(ids); this.stop(); const tk = ++this.token; this.btn = btn; this.onAyah = onAyah; setBtn(btn, true);
+    if (ids.length > 1) ids.forEach(i => audioResponse(i).catch(() => {}));
     try {
-      let src;
-      try { const r = await audioResponse(i); src = URL.createObjectURL(await r.blob()); this.blob = src; }
-      catch (e) { if (!navigator.onLine) throw e; src = audioUrl(i); }
-      if (tk !== this.token) return;
-      this.el.src = src;
       for (let n = 0; n < times; n++) {
-        this.el.currentTime = 0; await this.el.play();
-        await new Promise((res, rej) => { this.el.onended = res; this.el.onerror = () => rej(new Error('audio')); this.wake = res; });
-        if (tk !== this.token) return;
-        onCount && onCount(n + 1);
+        for (const i of ids) {
+          let src, isBlob = true;
+          try { const r = await audioResponse(i); src = URL.createObjectURL(await r.blob()); }
+          catch (e) { if (!navigator.onLine) throw e; src = audioUrl(i); isBlob = false; }
+          if (tk !== this.token) { if (isBlob) URL.revokeObjectURL(src); return; }
+          if (this.blob) URL.revokeObjectURL(this.blob); this.blob = isBlob ? src : null;
+          onAyah && onAyah(i);
+          this.el.src = src; await this.el.play();
+          await new Promise((res, rej) => { this.el.onended = res; this.el.onerror = () => rej(new Error('audio')); this.wake = res; });
+          if (tk !== this.token) return;
+        }
+        onAyah && onAyah(null); onCount && onCount(n + 1);
         if (n < times - 1) await sleep(500);
         if (tk !== this.token) return;
       }
-    } catch (e) { if (tk === this.token) toast(navigator.onLine ? 'This audio could not be played.' : 'This ayah’s audio is not downloaded yet. Connect once to fetch it.'); }
-    finally { if (tk === this.token) { setBtn(btn, false); this.btn = null; } }
+    } catch (e) { if (tk === this.token) toast(navigator.onLine ? 'This audio could not be played.' : 'This audio is not downloaded yet. Connect once to fetch it.'); }
+    finally { if (tk === this.token) { setBtn(btn, false); this.btn = null; onAyah && onAyah(null); this.onAyah = null; } }
   },
-  stop() { this.token++; try { this.el.pause(); } catch (e) { /* not started */ } if (this.wake) this.wake(); this.wake = null; if (this.blob) { URL.revokeObjectURL(this.blob); this.blob = null; } if (this.btn) setBtn(this.btn, false); this.btn = null; },
+  stop() { this.token++; try { this.el.pause(); } catch (e) { /* not started */ } if (this.wake) this.wake(); this.wake = null; if (this.blob) { URL.revokeObjectURL(this.blob); this.blob = null; } if (this.btn) setBtn(this.btn, false); this.btn = null; if (this.onAyah) this.onAyah(null); this.onAyah = null; },
 };
 function setBtn(b, playing) { if (!b) return; b.replaceChildren(icon(playing ? 'pause' : 'play')); b.setAttribute('aria-label', playing ? 'Stop' : 'Play'); b.dataset.playing = playing ? '1' : ''; }
 function playBtn(i, opts = {}) {
   const b = h('button', { class: 'play' + (opts.small ? ' sm' : ''), type: 'button' });
   setBtn(b, false);
-  b.onclick = () => { if (b.dataset.playing) player.stop(); else player.play(i, opts.times ? opts.times() : 1, opts.onCount, b); };
+  b.onclick = () => { if (b.dataset.playing) player.stop(); else player.play(i, opts.times ? opts.times() : 1, opts.onCount, b, opts.onAyah); };
   return b;
 }
 let prefetching = false;
@@ -210,15 +214,60 @@ function setKnown(sn, on) {
 }
 
 /* ================= session ================= */
+const blockSize = () => S.settings.block || 10;
+const REV_CHUNK = 30;
+// Splits ayat into passages: consecutive ayat of one surah, at most `max` long.
+function runs(list, max) {
+  const out = []; let cur = [];
+  for (const i of list) {
+    const p = cur[cur.length - 1];
+    if (cur.length && (i !== p + 1 || Q.surah[i] !== Q.surah[p] || cur.length >= max)) { out.push(cur); cur = []; }
+    cur.push(i);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+const nextBlock = () => runs(newQueue(blockSize(), Infinity), blockSize())[0] || [];
+const refRange = ids => ids.length === 1 ? ref(ids[0]) : `${surahOf(ids[0]).en} ${Q.surah[ids[0]]}:${Q.num[ids[0]]}–${Q.num[ids[ids.length - 1]]}`;
+const whereRange = ids => { const a = Q.page[ids[0]], b = Q.page[ids[ids.length - 1]]; return (a === b ? `Page ${a}` : `Pages ${a}–${b}`) + ` · Juz ${Q.juz[ids[0]]}`; };
+
+// Renders a passage. o.hide(k) hides word k; o.onTap(i, span) makes each ayah tappable.
+function passage(ids, o = {}) {
+  const box = h('div', {}); const b = basmalaFor(ids[0]); if (b) box.append(b);
+  const q = h('div', { class: 'q ' + (ids.length === 1 ? 'center' : ''), lang: 'ar', dir: 'rtl' }); let k = 0; box.spans = {};
+  for (const i of ids) {
+    const sp = h('span', { class: 'ay' + (o.onTap ? ' tap' : '') });
+    if (o.hide) for (const w of C.words(Q.text[i])) {
+      const hid = o.hide(k++), ws = h('span', { class: 'w' + (hid ? ' hide' : '') }, w);
+      if (hid) ws.onclick = () => { ws.classList.add('peek'); setTimeout(() => ws.classList.remove('peek'), 1600); };
+      sp.append(ws, ' ');
+    } else sp.append(Q.text[i], ' ');
+    sp.append(h('span', { class: 'end' }, endMark(Q.num[i])), ' ');
+    if (o.onTap) { sp.tabIndex = 0; sp.setAttribute('role', 'button'); sp.onclick = () => o.onTap(i, sp); }
+    box.spans[i] = sp; q.append(sp);
+  }
+  box.append(q); return box;
+}
+// After revealing, tap an ayah to mark it: once shaky, twice forgot, again to clear.
+function markable(ids, marks, onChange) {
+  const pas = passage(ids, { onTap: (i, sp) => {
+    marks[i] = marks[i] === 'shaky' ? 'forgot' : marks[i] === 'forgot' ? undefined : 'shaky';
+    sp.classList.toggle('m-shaky', marks[i] === 'shaky'); sp.classList.toggle('m-forgot', marks[i] === 'forgot'); onChange();
+  } });
+  for (const i of ids) if (marks[i]) pas.spans[i].classList.add('m-' + marks[i]);
+  return pas;
+}
+function markDone(ids, marks, cb) {
+  const btn = h('button', { class: 'btn wide', onclick: cb });
+  const upd = () => { const s = ids.filter(i => marks[i] === 'shaky').length, f = ids.filter(i => marks[i] === 'forgot').length;
+    btn.textContent = !s && !f ? 'All solid' : 'Done · ' + [s ? `${s} shaky` : '', f ? `${f} forgot` : ''].filter(Boolean).join(', '); };
+  upd(); return { btn, upd, hint: h('p', { class: 'small muted', style: 'text-align:center' }, 'Tap any ayah you stumbled on: once for shaky, twice for forgot.') };
+}
+
 function buildSession(extra) {
   const g = goal(), items = [];
-  const rev = g.rl.list.slice(0, 20);
-  for (const n of rev) items.push({ type: 'review', n });
-  if (g.rl.list.length <= 20) {
-    let fresh = g.newToday.slice(0, S.settings.chunkNew);
-    if (!fresh.length && (extra || !items.length)) fresh = newQueue(S.settings.chunkNew, Infinity);
-    for (const n of fresh) items.push({ type: 'learn', n });
-  }
+  for (const ids of runs(g.rl.list.slice(0, REV_CHUNK), blockSize())) items.push({ type: 'review', ids });
+  if (g.rl.list.length <= REV_CHUNK && (g.newToday.length || extra || !items.length)) { const b = nextBlock(); if (b.length) items.push({ type: 'learn', ids: b }); }
   return items;
 }
 function startSession(extra) {
@@ -226,79 +275,87 @@ function startSession(extra) {
   if (!items.length) { toast('Everything is memorized and nothing is due. Alhamdulillah.'); return; }
   runSession({ items, idx: 0, newDone: [], rev: 0, kind: 'daily' });
 }
-function sessionShell(ses, body, i, stepNo) {
+function pickAyah(ids, cb) {
+  if (ids.length === 1) return cb(ids[0]);
+  openSheet(h('h2', {}, 'Save which ayah?'), h('div', { class: 'list' }, ids.map(i => h('button', { class: 'item', onclick: () => cb(i) }, h('div', { class: 'meta' }, h('span', {}, ref(i))),
+    h('div', { class: 'q sm', lang: 'ar', dir: 'rtl' }, C.words(Q.text[i]).slice(0, 5).join(' '), C.words(Q.text[i]).length > 5 ? h('span', { class: 'muted' }, ' …') : null)))));
+}
+function sessionShell(ses, body, ids, stepNo) {
   const total = ses.items.length;
-  const saved = i != null && S.saved.some(x => x.n === i);
+  const saved = ids && ids.some(i => S.saved.some(x => x.n === i));
   return h('div', { class: 'sess' },
     h('div', { class: 'sess-head' },
       h('button', { class: 'iconbtn', 'aria-label': 'Close and keep progress', onclick: closeOverlay }, icon('x')),
       h('div', { class: 'bar', role: 'progressbar', 'aria-valuenow': ses.idx, 'aria-valuemax': total }, h('i', { style: `width:${Math.round(100 * ses.idx / Math.max(1, total))}%` })),
-      i != null ? h('button', { class: 'iconbtn' + (saved ? ' on' : ''), 'aria-label': 'Save this ayah', onclick: () => saveSheet(i, () => runSession(ses)) }, icon('bookmark')) : null),
+      ids ? h('button', { class: 'iconbtn' + (saved ? ' on' : ''), 'aria-label': 'Save an ayah', onclick: () => { player.stop(); pickAyah(ids, i => saveSheet(i, () => runSession(ses))); } }, icon('bookmark')) : null),
     stepNo ? h('div', { class: 'steps', 'aria-label': `Step ${stepNo} of 5` }, [1, 2, 3, 4, 5].map(n => h('i', { class: n <= stepNo ? 'on' : '' }))) : null,
-    i != null ? h('div', { class: 'meta' }, h('span', {}, ref(i)), h('span', {}, where(i))) : null,
+    ids ? h('div', { class: 'meta' }, h('span', {}, refRange(ids)), h('span', {}, whereRange(ids))) : null,
     body);
 }
 function runSession(ses) {
   player.stop();
-  if (ses.idx >= ses.items.length) {
-    if (ses.newDone.length >= 2 && !ses.linked) return linkStep(ses);
-    return finishSession(ses);
-  }
+  if (ses.idx >= ses.items.length) return finishSession(ses);
   const it = ses.items[ses.idx];
   if (it.type === 'learn') lesson(ses, it); else if (it.type === 'review') review(ses, it); else testItem(ses, it);
 }
 const nextItem = ses => { ses.idx++; markDay(); runSession(ses); };
 
 function lesson(ses, it) {
-  const i = it.n, ws = C.words(Q.text[i]);
-  const st = it.st = it.st || { step: 1, listens: 0, reads: 0, hide: 1, off: Math.floor(Math.random() * 3), retry: false, revealed: false, repeat: S.settings.repeat };
-  const go = step => { st.step = step; player.stop(); draw(); };
+  const ids = it.ids, many = ids.length > 1, nWords = ids.reduce((a, i) => a + C.words(Q.text[i]).length, 0);
+  const st = it.st = it.st || { step: 1, listens: 0, reads: 0, hide: 1, off: Math.floor(Math.random() * 3), retry: false, revealed: false, repeat: S.settings.repeat, marks: {} };
+  const go = step => { st.step = step; player.stop(); draw(); $('#overlay').scrollTop = 0; };
   const skip = to => h('button', { class: 'linkbtn', onclick: () => go(to) }, 'Skip this step');
+  const what = many ? `these ${ids.length} ayat` : 'the ayah';
   function draw() {
     let stage, actions;
     if (st.step === 1) {
       const count = h('span', { class: 'num muted' }, `${st.listens} / ${st.repeat}`);
       const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Repeat' }, [3, 5, 10].map(n => h('button', { 'aria-pressed': String(st.repeat === n), onclick: () => { st.repeat = S.settings.repeat = n; st.listens = 0; save(); go(1); } }, n + '×')));
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Listen'), h('span', { class: 'muted small' }, 'Follow each word with your eyes.')), basmalaFor(i), qText(i, 'center'),
-        h('div', { class: 'playrow' }, seg, playBtn(i, { times: () => Math.max(1, st.repeat - st.listens), onCount: () => { st.listens++; count.textContent = `${st.listens} / ${st.repeat}`; } }), count));
+      const pas = passage(ids, many ? { onTap: i => player.play([i], 1, null, null, now) } : {});
+      const now = i => { for (const k in pas.spans) pas.spans[k].classList.toggle('now', +k === i); if (i != null && many) pas.spans[i].scrollIntoView({ block: 'nearest', behavior: 'smooth' }); };
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Listen'), h('span', { class: 'muted small' }, many ? 'Follow the words. Tap one ayah to hear it alone.' : 'Follow each word with your eyes.')),
+        many ? null : pas,
+        h('div', { class: 'playrow' }, seg, playBtn(ids, { times: () => Math.max(1, st.repeat - st.listens), onCount: () => { st.listens++; count.textContent = `${st.listens} / ${st.repeat}`; }, onAyah: now }), count),
+        many ? pas : null);
       actions = [h('button', { class: 'btn wide', onclick: () => go(2) }, 'Next')];
     } else if (st.step === 2) {
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Read it aloud'), h('span', { class: 'muted small' }, 'Three times, looking at the words.')), basmalaFor(i), qText(i, 'center'),
-        h('div', { class: 'playrow' }, playBtn(i, { small: true })));
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Read aloud'), h('span', { class: 'muted small' }, `Read ${what} three times, looking at the words.`)), passage(ids),
+        h('div', { class: 'playrow' }, playBtn(ids, { small: true })));
       actions = [h('button', { class: 'btn wide', onclick: () => { st.reads++; if (st.reads >= 3) go(3); else draw(); } }, `I read it aloud (${Math.min(st.reads + 1, 3)} of 3)`), skip(3)];
     } else if (st.step === 3) {
-      const hid = k => st.hide >= 3 || (st.hide === 2 ? (k + st.off) % 3 !== 1 : (k + st.off) % 3 === 0) || ws.length === 1;
-      const q = h('div', { class: 'q center', lang: 'ar', dir: 'rtl' });
-      ws.forEach((w, k) => { const sp = h('span', { class: 'w' + (hid(k) ? ' hide' : '') }, w); if (hid(k)) sp.onclick = () => { sp.classList.add('peek'); setTimeout(() => sp.classList.remove('peek'), 1600); }; q.append(sp, ' '); });
-      q.append(h('span', { class: 'end' }, endMark(Q.num[i])));
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, ['Some words hidden', 'More words hidden', 'All words hidden'][st.hide - 1]), h('span', { class: 'muted small' }, 'Say the whole ayah. Tap a gap to peek.')), q,
-        h('div', { class: 'playrow' }, playBtn(i, { small: true })));
-      actions = [h('button', { class: 'btn wide', onclick: () => { if (st.hide < 3) { st.hide++; draw(); } else go(4); } }, st.hide < 3 ? 'Hide more' : 'Next'), skip(4)];
+      const hid = k => st.hide >= 3 || nWords === 1 || (st.hide === 2 ? (k + st.off) % 3 !== 1 : (k + st.off) % 3 === 0);
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, ['Some words hidden', 'More words hidden', 'All words hidden'][st.hide - 1]), h('span', { class: 'muted small' }, `Recite ${what} aloud. Tap a gap to peek.`)), passage(ids, { hide: hid }),
+        h('div', { class: 'playrow' }, playBtn(ids, { small: true })));
+      actions = [h('button', { class: 'btn wide', onclick: () => { if (st.hide < 3) { st.hide++; draw(); $('#overlay').scrollTop = 0; } else go(4); } }, st.hide < 3 ? 'Hide more' : 'Next'), skip(4)];
     } else if (st.step === 4) {
-      const parts = C.tiles(ws);
+      const parts = many ? ids.map(i => C.words(Q.text[i]).slice(0, 4).join(' ')) : C.tiles(C.words(Q.text[ids[0]]));
       if (parts.length < 2) return go(5);
       const built = h('div', { class: 'q sm built', lang: 'ar', dir: 'rtl' });
       const btnNext = h('button', { class: 'btn wide', hidden: true, onclick: () => go(5) }, 'Next');
       let pos = 0;
       const order = parts.map((t, k) => k); do { order.sort(() => Math.random() - 0.5); } while (order.every((v, k) => v === k));
-      const pool = h('div', { class: 'tiles' }, order.map(k => { const b = h('button', { class: 'tile', lang: 'ar' }, parts[k]); b.onclick = () => {
-        if (parts[k] === parts[pos]) { b.classList.add('used'); built.append(parts[pos], ' '); pos++; if (pos === parts.length) { btnNext.hidden = false; pool.hidden = true; } }
+      const pool = h('div', { class: 'tiles' }, order.map(k => { const b = h('button', { class: 'tile', lang: 'ar' }, parts[k], many ? h('span', { class: 'muted' }, ' …') : null); b.onclick = () => {
+        if (parts[k] === parts[pos]) { b.classList.add('used'); if (many) built.append(Q.text[ids[pos]], ' ', h('span', { class: 'end' }, endMark(Q.num[ids[pos]])), ' '); else built.append(parts[pos], ' '); pos++; if (pos === parts.length) { btnNext.hidden = false; pool.hidden = true; } }
         else { b.classList.remove('no'); void b.offsetWidth; b.classList.add('no'); } }; return b; }));
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Put it in order'), h('span', { class: 'muted small' }, 'Tap the parts from the beginning of the ayah.')), built, pool);
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, many ? 'Put the ayat in order' : 'Put it in order'), h('span', { class: 'muted small' }, many ? 'Tap the beginning of each ayah, from first to last.' : 'Tap the parts from the beginning of the ayah.')), built, pool);
       actions = [btnNext, skip(5)];
     } else {
-      const finish = rating => {
-        if (rating === 'forgot' && !st.retry) { st.retry = true; st.revealed = false; st.hide = 2; toast('No problem. One more pass, then try again.'); return go(3); }
-        const had = S.cards[i];
-        S.cards[i] = { ...C.rate(had || null, rating, TODAY), t: had ? had.t : TODAY };
-        if (had) { dayRec().r = (dayRec().r || 0) + 1; ses.rev++; } else { dayRec().n = (dayRec().n || 0) + 1; ses.newDone.push(i); }
+      const finish = () => {
+        if (ids.some(i => st.marks[i] === 'forgot') && !st.retry) { st.retry = true; st.revealed = false; st.hide = 2; st.marks = {}; toast('No problem. One more pass, then try again.'); return go(3); }
+        for (const i of ids) {
+          const had = S.cards[i];
+          S.cards[i] = { ...C.rate(had || null, st.marks[i] || 'solid', TODAY), t: had ? had.t : TODAY };
+          if (had) { dayRec().r = (dayRec().r || 0) + 1; ses.rev++; } else { dayRec().n = (dayRec().n || 0) + 1; ses.newDone.push(i); }
+        }
         nextItem(ses);
       };
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Recite from memory'), h('span', { class: 'muted small' }, st.revealed ? 'How did it go?' : 'Say it aloud, then check yourself.')),
-        st.revealed ? [basmalaFor(i), qText(i, 'center'), h('div', { class: 'playrow' }, playBtn(i, { small: true }))] : h('div', { class: 'hidden-box' }, h('div', {}, h('div', {}, ref(i)), h('div', { class: 'small' }, where(i)))));
-      actions = st.revealed ? [rateButtons(finish)] : [h('button', { class: 'btn wide', onclick: () => { st.revealed = true; draw(); } }, 'Reveal')];
+      let content;
+      if (!st.revealed) { content = h('div', { class: 'hidden-box' }, h('div', {}, h('div', {}, refRange(ids)), h('div', { class: 'small' }, whereRange(ids)))); actions = [h('button', { class: 'btn wide', onclick: () => { st.revealed = true; draw(); } }, 'Reveal')]; }
+      else if (many) { const md = markDone(ids, st.marks, finish); content = [markable(ids, st.marks, md.upd), md.hint]; actions = [md.btn]; }
+      else { content = [passage(ids), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = [rateButtons(r => { st.marks[ids[0]] = r === 'solid' ? undefined : r; finish(); })]; }
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Recite from memory'), h('span', { class: 'muted small' }, st.revealed ? 'How did it go?' : `Recite ${what} aloud, then check yourself.`)), content);
     }
-    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], i, st.step));
+    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], ids, st.step));
   }
   draw();
 }
@@ -315,21 +372,25 @@ function cueBefore(i) {
     h('div', { class: 'q sm dim center', lang: 'ar', dir: 'rtl' }, w.length > 6 ? h('span', { class: 'muted' }, '… ') : null, tail, ' ', h('span', { class: 'end' }, endMark(Q.num[i - 1]))));
 }
 function review(ses, it) {
-  const i = it.n; let revealed = false, hint = false;
-  const act = rating => {
+  const ids = it.ids, many = ids.length > 1, marks = {}; let revealed = false, hint = false;
+  const finish = () => {
     if (!it.retry) {
-      S.cards[i] = C.rate(S.cards[i], rating, TODAY);
-      dayRec().r = (dayRec().r || 0) + 1; ses.rev++;
-      if (rating === 'forgot') { let at = ses.items.findIndex((x, k) => k > ses.idx && x.type !== 'review'); if (at < 0) at = ses.items.length; ses.items.splice(at, 0, { type: 'review', n: i, retry: true }); }
+      for (const i of ids) { S.cards[i] = C.rate(S.cards[i], marks[i] || 'solid', TODAY); dayRec().r = (dayRec().r || 0) + 1; ses.rev++; }
+      const again = ids.filter(i => marks[i] === 'forgot');
+      if (again.length) { let at = ses.items.findIndex((x, k) => k > ses.idx && x.type !== 'review'); if (at < 0) at = ses.items.length; ses.items.splice(at, 0, ...runs(again, blockSize()).map(r => ({ type: 'review', ids: r, retry: true }))); }
     }
     nextItem(ses);
   };
   function draw() {
-    const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, it.retry ? 'Once more' : 'Review'), h('span', { class: 'muted small' }, `Recite ayah ${Q.num[i]} from memory.`)),
-      cueBefore(i),
-      revealed ? [qText(i, 'center'), h('div', { class: 'playrow' }, playBtn(i, { small: true }))]
-        : h('div', { class: 'hidden-box' }, hint ? h('div', { class: 'q sm center', lang: 'ar', dir: 'rtl' }, C.words(Q.text[i])[0], h('span', { class: 'muted' }, ' …')) : h('button', { class: 'linkbtn', onclick: () => { hint = true; draw(); } }, 'Show the first word')));
-    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, revealed ? rateButtons(act) : h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal'))], i));
+    let content, actions;
+    if (!revealed) {
+      content = h('div', { class: 'hidden-box' }, hint ? h('div', { class: 'q sm center', lang: 'ar', dir: 'rtl' }, C.words(Q.text[ids[0]])[0], h('span', { class: 'muted' }, ' …')) : h('button', { class: 'linkbtn', onclick: () => { hint = true; draw(); } }, 'Show the first word'));
+      actions = h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal');
+    } else if (many) { const md = markDone(ids, marks, finish); content = [markable(ids, marks, md.upd), md.hint]; actions = md.btn; }
+    else { content = [passage(ids), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = rateButtons(r => { marks[ids[0]] = r === 'solid' ? undefined : r; finish(); }); }
+    const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, it.retry ? 'Once more' : 'Review'), h('span', { class: 'muted small' }, many ? `Recite ayat ${Q.num[ids[0]]}–${Q.num[ids[ids.length - 1]]} from memory.` : `Recite ayah ${Q.num[ids[0]]} from memory.`)),
+      revealed ? null : cueBefore(ids[0]), content);
+    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], ids));
   }
   draw();
 }
@@ -340,7 +401,7 @@ function testItem(ses, it) {
     const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'What comes next?'), h('span', { class: 'muted small' }, 'Read this ayah, then recite the one after it.')),
       qText(i, 'center'),
       revealed ? [h('p', { class: 'muted small', style: 'text-align:center' }, 'Next ayah'), qText(nx, 'center'), h('div', { class: 'playrow' }, playBtn(nx, { small: true }))] : h('div', { class: 'hidden-box' }, 'Recite the next ayah aloud'));
-    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, revealed ? rateButtons(act) : h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal'))], i));
+    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, revealed ? rateButtons(act) : h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal'))], [i]));
   }
   draw();
 }
@@ -352,19 +413,6 @@ function startTest() {
   S.lastTest = TODAY; save();
   runSession({ items: pool.slice(0, 10).map(n => ({ type: 'test', n })), idx: 0, newDone: [], rev: 0, kind: 'test' });
 }
-function linkStep(ses) {
-  ses.linked = true;
-  const ids = [...ses.newDone].sort((a, b) => a - b);
-  const label = i => C.words(Q.text[i]).slice(0, 4).join(' ');
-  const built = h('div', { class: 'list' }); let pos = 0;
-  const btn = h('button', { class: 'btn wide', hidden: true, onclick: () => runSession(ses) }, 'Finish');
-  const order = ids.map((x, k) => k); do { order.sort(() => Math.random() - 0.5); } while (order.length > 1 && order.every((v, k) => v === k));
-  const pool = h('div', { class: 'tiles' }, order.map(k => { const b = h('button', { class: 'tile', lang: 'ar' }, label(ids[k]), h('span', { class: 'muted' }, ' …')); b.onclick = () => {
-    if (k === pos) { b.classList.add('used'); built.append(h('div', { class: 'q sm', lang: 'ar', dir: 'rtl' }, Q.text[ids[k]], ' ', h('span', { class: 'end' }, endMark(Q.num[ids[k]])))); pos++; if (pos === ids.length) { btn.hidden = false; pool.hidden = true; } }
-    else { b.classList.remove('no'); void b.offsetWidth; b.classList.add('no'); } }; return b; }));
-  const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Join today’s ayat'), h('span', { class: 'muted small' }, 'Tap them in order, then recite them together.')), built, pool);
-  overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, btn, h('button', { class: 'linkbtn', onclick: () => runSession(ses) }, 'Skip this step'))], null));
-}
 function finishSession(ses) {
   markDay();
   const g = goal(), st = C.streak(S.days, TODAY);
@@ -372,7 +420,7 @@ function finishSession(ses) {
   const lines = [];
   if (ses.kind === 'test') lines.push(`${ses.score || 0} of ${ses.items.length} solid.`);
   if (ses.newDone.length) lines.push(`${plural(ses.newDone.length, 'new ayah', 'new ayat')} memorized.`);
-  if (ses.rev && ses.kind !== 'test') lines.push(`${plural(ses.rev, 'review')} done.`);
+  if (ses.rev && ses.kind !== 'test') lines.push(`${plural(ses.rev, 'ayah', 'ayat')} reviewed.`);
   if (g.hasTarget) lines.push(g.finished ? 'Today’s goal is complete.' : `${fmt(g.done)} of ${fmt(g.target)} ${g.unit} today.`);
   const more = !g.finished && buildSession(false).length > 0;
   overlay(h('div', { class: 'sess' }, h('div', { class: 'done' }, motes, h('div', { class: 'seal' }, icon('check')),
@@ -459,20 +507,20 @@ function viewToday() {
   }
 
   // start
-  const revNow = Math.min(20, g.rl.list.length), newNow = g.rl.list.length <= 20 ? Math.min(S.settings.chunkNew, g.newToday.length) : 0;
+  const revNow = Math.min(REV_CHUNK, g.rl.list.length), newNow = g.rl.list.length <= REV_CHUNK && g.newToday.length ? nextBlock().length : 0;
   let subl;
-  if (revNow && newNow) subl = `${plural(revNow, 'review')}, then ${plural(newNow, 'new ayah', 'new ayat')}`;
-  else if (revNow) subl = `${plural(revNow, 'review')}${g.rl.total > revNow ? ` of ${g.rl.total} due` : ''} first`;
-  else if (newNow) subl = `${plural(newNow, 'new ayah', 'new ayat')} · about ${newNow * 5} minutes`;
-  else subl = g.finished ? 'Learn ahead' : 'A few new ayat';
+  if (revNow && newNow) subl = `${plural(revNow, 'ayah', 'ayat')} to review, then ${newNow} new`;
+  else if (revNow) subl = `${plural(revNow, 'ayah', 'ayat')} to review${g.rl.total > revNow ? ` of ${g.rl.total} due` : ''}`;
+  else if (newNow) subl = `${plural(newNow, 'new ayah', 'new ayat')} together`;
+  else subl = g.finished ? 'Learn ahead' : 'A new passage';
   out.push(h('button', { class: 'start', id: 'start', onclick: () => startSession(g.finished) }, C.isActive(d) ? (g.finished && !revNow ? 'Keep going' : 'Continue') : 'Start', h('small', {}, subl)));
-  if (g.hasTarget && !g.finished && g.newToday.length) out.push(h('p', { class: 'small muted', style: 'text-align:center' }, `${plural(g.newToday.length, 'ayah', 'ayat')} left for today’s goal, in short sessions of ${S.settings.chunkNew}.`));
+  if (g.hasTarget && !g.finished && g.newToday.length) out.push(h('p', { class: 'small muted', style: 'text-align:center' }, `${plural(g.newToday.length, 'ayah', 'ayat')} left for today’s goal, in passages of up to ${blockSize()}.`));
 
   const sinceTest = S.lastTest ? diffDays(S.lastTest, TODAY) : 99;
   out.push(h('div', { class: 'card' }, h('div', { class: 'row between' }, h('div', { class: 'grow' }, h('h2', {}, 'Test me'), h('p', { class: 'small muted' }, sinceTest >= 7 ? 'Your weekly test is ready: I show an ayah, you recite the next.' : `Last test ${sinceTest === 0 ? 'today' : plural(sinceTest, 'day') + ' ago'}.`)),
     h('button', { class: 'btn ' + (sinceTest >= 7 ? '' : 'ghost'), onclick: startTest }, 'Test'))));
   if (!navigator.onLine) out.push(h('p', { class: 'small muted', style: 'text-align:center' }, 'Offline. Text works; audio plays for ayat already downloaded.'));
-  prefetch([...g.rl.list.slice(0, 20), ...g.newToday.slice(0, 40)]);
+  prefetch([...g.rl.list.slice(0, REV_CHUNK), ...g.newToday.slice(0, 40)]);
   return out;
 }
 
@@ -521,7 +569,7 @@ function ayahSheet(i) {
   openSheet(h('div', { class: 'row between' }, h('h2', {}, ref(i)), h('span', { class: 'muted small' }, where(i))), qText(i, 'sm'),
     h('p', { class: 'small muted' }, c ? `Memorized · ${['', 'new', 'settling', 'good', 'strong'][C.strength(c, TODAY)]} · next review ${c.d <= TODAY ? 'today' : 'in ' + plural(diffDays(TODAY, c.d), 'day')}` : 'Not memorized yet'),
     h('div', { class: 'row' }, playBtn(i, { small: true }), h('button', { class: 'btn ghost grow', onclick: () => { player.stop(); saveSheet(i, () => {}); } }, S.saved.some(x => x.n === i) ? 'Edit saved' : 'Save'),
-      h('button', { class: 'btn grow', onclick: () => { closeSheet(); runSession({ items: [{ type: 'learn', n: i }], idx: 0, newDone: [], rev: 0, kind: 'practice' }); } }, 'Practice')));
+      h('button', { class: 'btn grow', onclick: () => { closeSheet(); runSession({ items: [{ type: 'learn', ids: [i] }], idx: 0, newDone: [], rev: 0, kind: 'practice' }); } }, 'Practice')));
 }
 
 function viewProgress() {
@@ -587,7 +635,7 @@ function settingsSheet() {
     st.mode === 'manual' ? h('div', { class: 'row' }, h('div', { class: 'field grow' }, h('label', { for: 'set-goaln' }, 'Amount'), h('input', { type: 'number', id: 'set-goaln', min: '1', max: '60', value: st.goalN, onchange: e => { st.goalN = Math.max(1, Math.min(60, +e.target.value || 1)); save(); render(); } })),
       h('div', { class: 'grow' }, sel('set-unit', 'Unit', [['ayahs', 'ayat'], ['pages', 'pages']], st.goalUnit, v => { st.goalUnit = v; })))
       : sel('set-ram', 'In Ramadan (8 Feb to 9 Mar)', [[1.25, 'A quarter more each day'], [1.5, 'Half as much again'], [2, 'Double']], st.ramFactor, v => { st.ramFactor = +v; }),
-    sel('set-chunk', 'New ayat per session', [[1, '1'], [3, '3'], [5, '5'], [10, '10']], st.chunkNew, v => { st.chunkNew = +v; }),
+    sel('set-block', 'Ayat per lesson', [[1, '1 (ayah by ayah)'], [3, '3'], [5, '5'], [10, '10'], [15, '15'], [20, '20']], st.block, v => { st.block = +v; }),
     sel('set-cap', 'Most reviews in a day', [[30, '30'], [60, '60'], [100, '100'], [200, '200']], st.reviewCap, v => { st.reviewCap = +v; }),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'set-prefetch', checked: st.prefetch, onchange: e => { st.prefetch = e.target.checked; save(); } }), 'Download today’s audio in advance'),
     h('button', { class: 'btn ghost wide', onclick: () => { closeSheet(); knownPicker(() => { $('#overlay').hidden = true; render(); }); } }, 'Surahs I already know'),

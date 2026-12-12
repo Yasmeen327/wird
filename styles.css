@@ -1,8 +1,8 @@
 /* Layout: one calm column, like a mushaf page with a margin. Sage and ivory ground, deep green for action, a little gold for marks. */
-@font-face { font-family: "Amiri Quran"; src: url("fonts/amiri-quran.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "Readex Pro"; src: url("fonts/readex-latin.woff2") format("woff2"); font-weight: 160 700; font-display: swap;
+@font-face { font-family: "Amiri Quran"; src: url("amiri-quran.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Readex Pro"; src: url("readex-latin.woff2") format("woff2"); font-weight: 160 700; font-display: swap;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: "Readex Pro"; src: url("fonts/readex-arabic.woff2") format("woff2"); font-weight: 160 700; font-display: swap;
+@font-face { font-family: "Readex Pro"; src: url("readex-arabic.woff2") format("woff2"); font-weight: 160 700; font-display: swap;
   unicode-range: U+0600-06FF, U+0750-077F, U+0870-088E, U+0890-0891, U+0897-08E1, U+08E3-08FF, U+200C-200E, U+2010-2011, U+204F, U+2E41, U+FB50-FDFF, U+FE70-FE74, U+FE76-FEFC; }
 
 :root {
@@ -85,6 +85,11 @@ button.chip { min-height: 34px; } button.chip.sel { background: var(--primary); 
 .q .w.hide { color: transparent; background: var(--surface2); cursor: pointer; user-select: none; }
 .q .w.hide.peek { color: var(--ink); background: var(--gold-soft); }
 .q .end { color: var(--gold); padding: 0 .12em; }
+.q .ay { border-radius: 8px; transition: background .2s; }
+.q .ay.tap { cursor: pointer; }
+.q .ay.now { background: var(--primary-soft); }
+.q .ay.m-shaky { background: var(--gold-soft); text-decoration: underline dashed var(--gold); text-underline-offset: .5em; }
+.q .ay.m-forgot { background: var(--s1); text-decoration: underline solid var(--gold); text-underline-offset: .5em; }
 .basmala { font-family: var(--quran); direction: rtl; text-align: center; font-size: 1.35rem; line-height: 2; color: var(--muted); }
 .meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .85rem; }
 .aname { font-family: var(--quran); direction: rtl; font-size: 1.05rem; line-height: 1.7; }
@@ -97,7 +102,7 @@ button.chip { min-height: 34px; } button.chip.sel { background: var(--primary); 
 .steps { display: flex; gap: 6px; justify-content: center; } .steps i { width: 26px; height: 4px; border-radius: 9px; background: var(--surface2); } .steps i.on { background: var(--gold); }
 .stage { background: var(--surface); border: 1px solid var(--line); border-radius: 22px; padding: 18px 18px 22px; display: grid; gap: 10px; }
 .prompt { text-align: center; display: grid; gap: 4px; } .prompt b { font-weight: 600; font-size: 1.05rem; }
-.actions { margin-top: auto; display: grid; gap: 10px; padding-top: 6px; }
+.actions { margin-top: auto; display: grid; gap: 10px; padding: 10px 0 4px; position: sticky; bottom: 0; background: var(--bg); }
 .seg { display: inline-flex; background: var(--surface2); border-radius: 12px; padding: 3px; }
 .seg button { min-width: 48px; min-height: 38px; padding: 0 12px; border-radius: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 500; box-shadow: var(--shadow); }
