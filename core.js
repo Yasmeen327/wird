@@ -78,15 +78,6 @@ export function words(text) {
   return out;
 }
 
-// Groups words into at most `max` tiles for the ordering exercise.
-export function tiles(ws, max = 10) {
-  if (ws.length <= 7) return ws.map(w => w);
-  const n = Math.min(max, Math.ceil(ws.length / 3));
-  const size = Math.ceil(ws.length / n), out = [];
-  for (let i = 0; i < ws.length; i += size) out.push(ws.slice(i, i + size).join(' '));
-  return out;
-}
-
 // Learning order: from Al-Baqarah to An-Nas, then Al-Fatihah.
 export function learnOrder(q) {
   const start = q.surahs[1].start, o = [];
@@ -227,4 +218,137 @@ export function dueList(cards, today, cap) {
   const pick = due.slice(0, Math.max(0, cap));
   pick.sort((a, b) => a - b);
   return { list: pick, total };
+}
+
+/* ---------- recitation matching (voice) ---------- */
+// The phone hears plain spelling, so matching uses the plain-spelling edition
+// (quran-simple-clean) from the same source. It is never shown; the page always
+// shows the Uthmani text.
+
+const ch = String.fromCharCode;
+const TATWEEL = ch(0x640), DAGGER = ch(0x670), SMALL = [ch(0x6E5), ch(0x6E6)];
+const FOLD = { 'أ': 'ا', 'إ': 'ا', 'آ': 'ا', 'ٱ': 'ا', 'ى': 'ي', 'ئ': 'ي', 'ؤ': 'و', 'ة': 'ه', 'ء': '' };
+// Reduces a word to bare letters so spelling habits do not count as mistakes.
+export function arNorm(w) {
+  let o = '';
+  for (const c of w.normalize('NFC')) {
+    if (c === TATWEEL || SMALL.includes(c) || !/\p{L}/u.test(c)) continue;
+    o += c in FOLD ? FOLD[c] : c;
+  }
+  return o;
+}
+const uthNorm = w => arNorm(w.split(DAGGER).join('ا'));
+
+export function lev(a, b) {
+  if (a === b) return 0;
+  const m = a.length, n = b.length; if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (x, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[n];
+}
+export function sameWord(a, b) {
+  if (a === b) return true;
+  const L = Math.max(a.length, b.length), S = Math.min(a.length, b.length);
+  if (S < 3) return false;
+  const d = lev(a, b);
+  return d <= (S >= 6 ? 2 : S >= 4 ? 1 : 0);
+}
+
+export function buildSimple(json) {
+  const src = json && json.data && json.data.surahs;
+  if (!Array.isArray(src) || src.length !== 114) throw new Error('Unexpected response: expected 114 surahs.');
+  const text = [];
+  for (const s of src) for (const a of s.ayahs) text.push(a.text.split(ch(0xFEFF)).join(''));
+  if (text.length !== 6236) throw new Error(`Expected 6236 ayat, got ${text.length}.`);
+  return { v: 1, edition: json.data.edition && json.data.edition.identifier, text };
+}
+
+// Surahs that open with separate letters. They are recited by letter name, which
+// phones write in many ways, so those words are matched leniently.
+const LETTER_SURAHS = [2, 3, 7, 10, 11, 12, 13, 14, 15, 19, 20, 26, 27, 28, 29, 30, 31, 32, 36, 38, 40, 41, 42, 43, 44, 45, 46, 50, 68];
+export const opensWithLetters = (surah, num) => (num === 1 && LETTER_SURAHS.includes(surah)) || (surah === 42 && num === 2);
+const LETTER_NAME = { 'ا': 'الف', 'ل': 'لام', 'م': 'ميم', 'ص': 'صاد', 'ر': 'را', 'ك': 'كاف', 'ه': 'ها', 'ي': 'يا', 'ع': 'عين', 'ط': 'طا', 'س': 'سين', 'ح': 'حا', 'ق': 'قاف', 'ن': 'نون' };
+
+// For one ayah: the plain words to listen for, each tied to the Uthmani word it belongs to.
+// uth: Uthmani ayah text as shown (basmala already removed); simple: plain text of the same ayah.
+export function matchPlan(uth, simple, o = {}) {
+  const uw = words(uth).map(uthNorm);
+  let sw = simple.split(' ').map(arNorm).filter(Boolean);
+  if (o.dropBasmala) sw = sw.slice(4);
+  const m = uw.length, n = sw.length, INF = 1e9;
+  const cost = (a, b) => lev(a, b) / Math.max(a.length, b.length, 1);
+  const D = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(INF)), B = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(null));
+  D[0][0] = 0;
+  const STEPS = [[1, 1], [1, 2], [2, 1], [1, 3], [3, 1], [1, 0], [0, 1]];
+  for (let i = 0; i <= m; i++) for (let j = 0; j <= n; j++) {
+    if (D[i][j] >= INF) continue;
+    for (const [a, b] of STEPS) {
+      if (i + a > m || j + b > n) continue;
+      const c = !a || !b ? 1.5 : cost(uw.slice(i, i + a).join(''), sw.slice(j, j + b).join('')) + (a + b > 2 ? 0.05 : 0);
+      if (D[i][j] + c < D[i + a][j + b]) { D[i + a][j + b] = D[i][j] + c; B[i + a][j + b] = [a, b]; }
+    }
+  }
+  const toks = new Array(n);
+  for (let i = m, j = n; i > 0 || j > 0;) {
+    const [a, b] = B[i][j];
+    for (let k = 0; k < b; k++) toks[j - 1 - k] = { k: sw[j - 1 - k], a: Math.max(0, Math.min(m - 1, i - a)), b: Math.max(0, i - 1) };
+    i -= a; j -= b;
+  }
+  let out = toks.map(t => ({ k: t.k, a: t.a, b: Math.max(t.a, t.b) }));
+  if (o.letters && out.length) {
+    const first = out[0];
+    const names = [...first.k].map(c => ({ k: LETTER_NAME[c] || c, a: first.a, b: first.b, soft: true }));
+    names[names.length - 1].g = names.length; names[names.length - 1].whole = first.k;
+    out = [...names, ...out.slice(1)];
+  }
+  return { toks: out, words: m, cost: D[m][n] };
+}
+
+// Follows a recitation. toks: expected plain words (k, soft). heard: normalised words so far.
+// Returns how far the reciter has got (pos) and, for each word before pos, 'ok', 'bad'
+// (another word was said) or 'miss' (skipped). A trailing word that does not match yet
+// is left pending, so a mistake is only counted once the reciter has moved past it.
+export function follow(toks, heard) {
+  const m = toks.length, n = heard.length, INS = 0.6;
+  const skip = j => (toks[j].soft ? 0.2 : 1);
+  const memo = new Map();
+  const same = (a, b) => { const key = a + '|' + b; let v = memo.get(key); if (v === undefined) { v = sameWord(a, b); memo.set(key, v); } return v; };
+  const W = m + 1, D = new Float64Array((n + 1) * W), B = new Uint8Array((n + 1) * W);
+  for (let j = 1; j <= m; j++) { D[j] = D[j - 1] + skip(j - 1); B[j] = 2; }
+  for (let i = 1; i <= n; i++) {
+    D[i * W] = i <= 12 ? Math.min(INS * i, 1.5) : 1.5 + INS * (i - 12); B[i * W] = 1;   // words said before the passage (isti'adha, basmala) cost little
+    for (let j = 1; j <= m; j++) {
+      const e = toks[j - 1].k, hw = heard[i - 1];
+      let best = D[(i - 1) * W + j] + INS, op = 1;                                    // extra word heard
+      let c = D[i * W + j - 1] + skip(j - 1); if (c < best) { best = c; op = 2; }      // expected word skipped
+      const eq = same(hw, e);
+      c = D[(i - 1) * W + j - 1] + (eq ? 0 : toks[j - 1].soft ? 0.5 : 1); if (c <= best) { best = c; op = eq ? 3 : 4; }
+      if (toks[j - 1].g && hw === toks[j - 1].whole) { c = D[(i - 1) * W + j - toks[j - 1].g]; if (c <= best) { best = c; op = 7; } }   // opening letters heard as one word
+      if (i > 1 && heard[i - 2] + hw === e) { c = D[(i - 2) * W + j - 1]; if (c <= best) { best = c; op = 5; } }      // one word heard as two
+      if (j > 1 && hw === toks[j - 2].k + e) { c = D[(i - 1) * W + j - 2]; if (c <= best) { best = c; op = 6; } }     // two words heard as one
+      D[i * W + j] = best; B[i * W + j] = op;
+    }
+  }
+  let end = 0;
+  for (let j = 1; j <= m; j++) if (D[n * W + j] <= D[n * W + end] + 1e-9) end = j;
+  const st = new Array(m).fill(null), real = new Uint8Array(m);
+  for (let i = n, j = end; j > 0;) {
+    const op = i === 0 ? 2 : B[i * W + j];
+    if (op === 1) i--;
+    else if (op === 2) { st[j - 1] = toks[j - 1].soft ? 'ok' : 'miss'; j--; }
+    else if (op === 3) { st[j - 1] = 'ok'; real[j - 1] = 1; i--; j--; }
+    else if (op === 4) { st[j - 1] = toks[j - 1].soft ? 'ok' : 'bad'; i--; j--; }
+    else if (op === 5) { st[j - 1] = 'ok'; real[j - 1] = 1; i -= 2; j--; }
+    else if (op === 6) { st[j - 1] = 'ok'; st[j - 2] = 'ok'; real[j - 1] = 1; i--; j -= 2; }
+    else { const g = toks[j - 1].g; for (let k = 1; k <= g; k++) st[j - k] = 'ok'; real[j - 1] = 1; i--; j -= g; }
+  }
+  // Leave unconfirmed trailing words pending.
+  let pos = end;
+  while (pos > 0 && !real[pos - 1]) pos--;
+  for (let j = pos; j < m; j++) st[j] = null;
+  return { pos, st };
 }

@@ -1,6 +1,6 @@
 // App shell cache. Quran text lives in IndexedDB and audio in its own cache,
 // both managed by the app, so this worker only handles the app's own files.
-const SHELL = 'wird-shell-v2';
+const SHELL = 'wird-shell-v3';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'manifest.webmanifest',
   'amiri-quran.woff2', 'readex-latin.woff2', 'readex-arabic.woff2',
   'icon-192.png', 'icon-512.png', 'maskable-512.png', 'apple-touch-icon.png'];

@@ -21,7 +21,7 @@ const IC = {
   chart: 'M3 20h18M6 20v-8M12 20V5M18 20v-11', bookmark: 'M6 3h12v18l-6-4-6 4z', x: 'M6 6l12 12M18 6L6 18', check: 'M5 12.5l4.5 4.5L19 7.5',
   play: 'M8 5v14l11-7z', pause: 'M7 5h4v14H7zM13 5h4v14h-4z', flame: 'M12 3c.6 3.2 4.5 4.6 4.5 9a4.5 4.5 0 0 1-9 0c0-1.7.7-2.8 1.7-3.8C10.4 7 11.6 5.3 12 3z',
   snow: 'M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9', left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7',
-  gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4', book: 'M4 5c3-1 5-1 8 1 3-2 5-2 8-1v14c-3-1-5-1-8 1-3-2-5-2-8-1zM12 6v14',
+  gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4', mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3', stop: 'M7 7h10v10H7z', book: 'M4 5c3-1 5-1 8 1 3-2 5-2 8-1v14c-3-1-5-1-8 1-3-2-5-2-8-1zM12 6v14',
 };
 const icon = n => h('span', { html: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="${IC[n]}"/></svg>`, style: 'display:contents' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -38,7 +38,7 @@ function openSheet(...kids) {
 }
 function closeSheet() { $('#sheet').hidden = true; $('#sheet').replaceChildren(); }
 function overlay(el) { const o = $('#overlay'); o.replaceChildren(el); o.hidden = false; o.scrollTop = 0; }
-function closeOverlay() { player.stop(); $('#overlay').hidden = true; $('#overlay').replaceChildren(); render(); }
+function closeOverlay() { player.stop(); mic.stop(); $('#overlay').hidden = true; $('#overlay').replaceChildren(); render(); }
 
 /* ================= storage ================= */
 const idb = (() => {
@@ -48,9 +48,9 @@ const idb = (() => {
   return { get: k => tx('readonly', s => s.get(k)), set: (k, v) => tx('readwrite', s => s.put(v, k)) };
 })();
 
-const DEFAULTS = () => ({ v: 1, cards: {}, days: {}, saved: [], labels: ['patience', 'worry', 'gratitude'], known: {}, anchor: null, ds: null,
+const DEFAULTS = () => ({ v: 2, cards: {}, days: {}, saved: [], labels: ['patience', 'worry', 'gratitude'], known: {}, anchor: null, ds: null,
   recite: {}, best: 0, lastTest: null, setup: false, kspread: 0,
-  settings: { theme: 'system', reciter: 'husary', repeat: 3, mode: 'deadline', goalUnit: 'ayahs', goalN: 10, ramFactor: 1.5, reviewCap: 60, block: 10, prefetch: true } });
+  settings: { theme: 'system', reciter: 'husary', repeat: 3, mode: 'deadline', goalUnit: 'ayahs', goalN: 10, ramFactor: 1.5, reviewCap: 60, block: 5, prefetch: true, mic: true } });
 let S = null, Q = null, TODAY = dkey(new Date()), ORDER = null, textVerified = null;
 
 async function loadState() {
@@ -59,7 +59,12 @@ async function loadState() {
   if (!s) { try { s = JSON.parse(localStorage.getItem('wird-state') || 'null'); } catch (e) { s = null; } }
   return migrate(s);
 }
-function migrate(s) { const d = DEFAULTS(); if (!s || typeof s !== 'object') return d; return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } }; }
+function migrate(s) {
+  const d = DEFAULTS(); if (!s || typeof s !== 'object') return d;
+  const out = { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } };
+  if ((s.v || 1) < 2) { out.settings.block = 5; out.v = 2; }   // passages became 5 ayat by request
+  return out;
+}
 let saveT;
 function save(now) {
   clearTimeout(saveT);
@@ -96,6 +101,75 @@ const ref = i => `${surahOf(i).en} ${Q.surah[i]}:${Q.num[i]}`;
 const where = i => `Page ${Q.page[i]} · Juz ${Q.juz[i]}`;
 function qText(i, cls = '') { return h('div', { class: 'q ' + cls, lang: 'ar', dir: 'rtl' }, Q.text[i], ' ', h('span', { class: 'end' }, endMark(Q.num[i]))); }
 function basmalaFor(i) { return Q.num[i] === 1 && Q.bas[Q.surah[i]] ? h('div', { class: 'basmala', lang: 'ar', dir: 'rtl' }, Q.bas[Q.surah[i]]) : null; }
+
+/* ================= listening ================= */
+// A plain-spelling copy of the same text, used only to compare with what the phone hears.
+const SIMPLE_API = 'https://api.alquran.cloud/v1/quran/quran-simple-clean';
+let SIMPLE = null, simpleP = null;
+function loadSimple() {
+  if (SIMPLE) return Promise.resolve(SIMPLE);
+  if (!simpleP) {
+    simpleP = (async () => {
+      let x = null; try { x = await idb.get('simple'); } catch (e) { x = null; }
+      if (!(x && x.v === 1 && x.text && x.text.length === 6236)) {
+        const res = await fetch(SIMPLE_API); if (!res.ok) throw new Error('The text source answered ' + res.status + '.');
+        x = C.buildSimple(await res.json());
+        try { await idb.set('simple', x); } catch (e) { /* usable for this visit */ }
+      }
+      return (SIMPLE = x);
+    })();
+    simpleP.catch(() => { simpleP = null; });
+  }
+  return simpleP;
+}
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const micWanted = () => !!SR && S.settings.mic !== false;
+const canRecite = () => micWanted() && !!SIMPLE;
+const heardWords = t => t.split(/\s+/).map(C.arNorm).filter(Boolean);
+const MIC_ERR = {
+  'not-allowed': 'The microphone is blocked. Allow it for this site in your browser settings, or use Reveal.',
+  'service-not-allowed': 'This browser does not allow listening here. Use Reveal and check yourself.',
+  'audio-capture': 'No microphone was found.',
+  'language-not-supported': 'This phone has no Arabic speech recognition. Use Reveal and check yourself.',
+  network: 'Listening needs an internet connection on this phone. Use Reveal while offline.',
+  stopped: 'Listening stopped. Tap the mic to try again, or use Reveal.',
+  unsupported: 'This browser cannot listen. Use Reveal and check yourself.',
+};
+const mic = {
+  rec: null, on: false, base: '', cur: '', cb: null, fails: 0,
+  start(cb) { this.stop(); player.stop(); this.cb = cb; this.on = true; this.base = ''; this.cur = ''; this.fails = 0; this.go(); },
+  go() {
+    let r; try { r = new SR(); } catch (e) { return this.fail('unsupported'); }
+    this.rec = r; r.lang = 'ar-SA'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    const t0 = Date.now(); let got = false;
+    r.onstart = () => { if (this.rec === r && this.cb) this.cb({ state: 'on' }); };
+    r.onresult = e => {
+      if (this.rec !== r) return; got = true;
+      // Phones report results differently: some repeat everything said so far in each
+      // result, others give separate pieces. Keep whichever reading does not repeat.
+      let acc = '';
+      for (let k = 0; k < e.results.length; k++) {
+        const t = (e.results[k][0].transcript || '').trim(); if (!t) continue;
+        acc = acc && heardWords(t).join(' ').startsWith(heardWords(acc).join(' ')) ? t : (acc + ' ' + t).trim();
+      }
+      this.cur = acc; this.cb && this.cb({ text: (this.base + ' ' + acc).trim() });
+    };
+    r.onerror = e => { if (this.rec === r && MIC_ERR[e.error] && e.error !== 'stopped' && e.error !== 'unsupported') this.fail(e.error); };
+    r.onend = () => {
+      if (this.rec !== r || !this.on) return;
+      this.base = (this.base + ' ' + this.cur).trim(); this.cur = '';
+      if (!got && Date.now() - t0 < 1500) { if (++this.fails >= 3) return this.fail('stopped'); } else this.fails = 0;
+      setTimeout(() => { if (this.on && this.rec === r) this.go(); }, 250);
+    };
+    try { r.start(); } catch (e) { this.fail('unsupported'); }
+  },
+  fail(code) { const cb = this.cb; this.stop(); cb && cb({ error: code }); },
+  stop() {
+    const was = this.on, cb = this.cb; this.on = false; this.cb = null; const r = this.rec; this.rec = null;
+    if (r) { r.onresult = r.onerror = r.onend = r.onstart = null; try { r.abort(); } catch (e) { /* already stopped */ } }
+    if (was && cb) cb({ state: 'off' });
+  },
+};
 
 /* ================= audio ================= */
 const RECITERS = { husary: { name: 'Mahmoud Khalil Al-Husary', dir: 'Husary_64kbps' }, muallim: { name: 'Al-Husary, Muallim (slow, for learners)', dir: 'Husary_Muallim_128kbps' } };
@@ -237,10 +311,10 @@ function passage(ids, o = {}) {
   const q = h('div', { class: 'q ' + (ids.length === 1 ? 'center' : ''), lang: 'ar', dir: 'rtl' }); let k = 0; box.spans = {};
   for (const i of ids) {
     const sp = h('span', { class: 'ay' + (o.onTap ? ' tap' : '') });
-    if (o.hide) for (const w of C.words(Q.text[i])) {
-      const hid = o.hide(k++), ws = h('span', { class: 'w' + (hid ? ' hide' : '') }, w);
-      if (hid) ws.onclick = () => { ws.classList.add('peek'); setTimeout(() => ws.classList.remove('peek'), 1600); };
-      sp.append(ws, ' ');
+    if (o.hide || o.wcls) for (const w of C.words(Q.text[i])) {
+      const hid = o.hide ? o.hide(k) : false, ws = h('span', { class: 'w' + (hid ? ' hide' : '') + (o.wcls && o.wcls[k] ? ' ' + o.wcls[k] : '') + (o.noPeek ? ' still' : '') }, w);
+      if (hid && !o.noPeek) ws.onclick = () => { ws.classList.add('peek'); setTimeout(() => ws.classList.remove('peek'), 1600); };
+      sp.append(ws, ' '); k++;
     } else sp.append(Q.text[i], ' ');
     sp.append(h('span', { class: 'end' }, endMark(Q.num[i])), ' ');
     if (o.onTap) { sp.tabIndex = 0; sp.setAttribute('role', 'button'); sp.onclick = () => o.onTap(i, sp); }
@@ -249,8 +323,8 @@ function passage(ids, o = {}) {
   box.append(q); return box;
 }
 // After revealing, tap an ayah to mark it: once shaky, twice forgot, again to clear.
-function markable(ids, marks, onChange) {
-  const pas = passage(ids, { onTap: (i, sp) => {
+function markable(ids, marks, onChange, wcls) {
+  const pas = passage(ids, { wcls, onTap: (i, sp) => {
     marks[i] = marks[i] === 'shaky' ? 'forgot' : marks[i] === 'forgot' ? undefined : 'shaky';
     sp.classList.toggle('m-shaky', marks[i] === 'shaky'); sp.classList.toggle('m-forgot', marks[i] === 'forgot'); onChange();
   } });
@@ -261,7 +335,81 @@ function markDone(ids, marks, cb) {
   const btn = h('button', { class: 'btn wide', onclick: cb });
   const upd = () => { const s = ids.filter(i => marks[i] === 'shaky').length, f = ids.filter(i => marks[i] === 'forgot').length;
     btn.textContent = !s && !f ? 'All solid' : 'Done · ' + [s ? `${s} shaky` : '', f ? `${f} forgot` : ''].filter(Boolean).join(', '); };
-  upd(); return { btn, upd, hint: h('p', { class: 'small muted', style: 'text-align:center' }, 'Tap any ayah you stumbled on: once for shaky, twice for forgot.') };
+  upd(); return { btn, upd, hint: h('p', { class: 'small muted', style: 'text-align:center' }, 'Tap an ayah to change its mark: once for shaky, twice for forgot, again to clear.') };
+}
+
+// The words to listen for across a passage, each tied to a shown word.
+function recitePlan(ids) {
+  const toks = [], wordAy = []; let off = 0;
+  for (const i of ids) {
+    const p = C.matchPlan(Q.text[i], SIMPLE.text[i], { dropBasmala: Q.num[i] === 1 && !!Q.bas[Q.surah[i]], letters: C.opensWithLetters(Q.surah[i], Q.num[i]) });
+    for (const t of p.toks) toks.push({ ...t, a: t.a + off, b: t.b + off });
+    for (let k = 0; k < p.words; k++) wordAy.push(i);
+    off += p.words;
+  }
+  return { toks, wordAy, n: off };
+}
+// Recite with every word hidden. Words appear as the phone hears them; a word said
+// differently or skipped is marked. onDone gets marks per ayah and classes per word.
+function reciteBox(ids, onDone) {
+  const plan = recitePlan(ids), bad = new Uint8Array(plan.n), peeked = new Set();
+  let shown = 0, minTok = 0, heard = [], finished = false;
+  const pas = passage(ids, { hide: () => true, noPeek: true }), wEls = [...pas.querySelectorAll('.w')];
+  const status = h('div', { class: 'small muted', role: 'status' }, 'Tap the mic, then recite. Each word appears as you say it.');
+  const heardEl = h('div', { class: 'heard', lang: 'ar', dir: 'rtl', 'aria-hidden': 'true' });
+  const count = h('span', { class: 'num small muted' });
+  const btn = h('button', { class: 'micbtn', type: 'button' });
+  const peekBtn = h('button', { class: 'btn ghost', type: 'button' }, 'Peek');
+  const setMic = on => { btn.replaceChildren(icon(on ? 'stop' : 'mic')); btn.classList.toggle('on', on); btn.setAttribute('aria-label', on ? 'Stop listening' : 'Start listening'); btn.setAttribute('aria-pressed', String(on)); };
+  setMic(false);
+  function paint() {
+    let nb = 0;
+    wEls.forEach((el, k) => {
+      const open = k < shown;
+      el.classList.toggle('hide', !open); el.classList.toggle('cur', k === shown && !finished);
+      el.classList.toggle('r-bad', open && !!bad[k]); el.classList.toggle('r-hint', open && peeked.has(k) && !bad[k]);
+      if (open && bad[k]) nb++;
+    });
+    count.textContent = `${shown} of ${plan.n} words` + (nb ? ` · ${plural(nb, 'mistake')}` : '');
+    const cur = wEls[Math.min(shown, plan.n - 1)]; if (cur && shown > 0) cur.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  function apply() {
+    const r = C.follow(plan.toks, heard), pos = Math.max(r.pos, minTok);
+    bad.fill(0);
+    for (let j = 0; j < r.pos; j++) if (r.st[j] === 'bad' || r.st[j] === 'miss') for (let w = plan.toks[j].a; w <= plan.toks[j].b; w++) bad[w] = 1;
+    shown = pos >= plan.toks.length ? plan.n : plan.toks[pos].a;
+    paint();
+    if (shown >= plan.n && !finished) { finished = true; mic.stop(); peekBtn.disabled = true; status.textContent = 'Complete.'; paint(); setTimeout(() => onDone(result()), 900); }
+  }
+  function result() {
+    const marks = {}, wcls = {}, per = {};
+    for (let k = 0; k < plan.n; k++) {
+      const a = plan.wordAy[k], o = per[a] = per[a] || { n: 0, bad: 0, hint: 0, open: 0 };
+      o.n++; if (k < shown) { o.open++; if (bad[k]) { o.bad++; wcls[k] = 'r-bad'; } else if (peeked.has(k)) { o.hint++; wcls[k] = 'r-hint'; } }
+    }
+    let mistakes = 0;
+    for (const i of ids) { const o = per[i]; if (!o || o.open < o.n) continue; mistakes += o.bad;
+      if (o.bad >= Math.max(2, Math.ceil(o.n / 4))) marks[i] = 'forgot'; else if (o.bad || o.hint) marks[i] = 'shaky'; }
+    return { marks, wcls, mistakes, words: shown, total: plan.n, used: heard.length > 0 || peeked.size > 0 };
+  }
+  btn.onclick = () => {
+    if (mic.on) { mic.stop(); return; }
+    mic.start(ev => {
+      if (ev.state === 'on') { setMic(true); status.textContent = 'Listening. Recite now.'; }
+      else if (ev.state === 'off') { setMic(false); if (!finished && !status.dataset.err) status.textContent = 'Paused. Tap the mic to go on.'; }
+      else if (ev.error) { setMic(false); status.dataset.err = '1'; status.textContent = MIC_ERR[ev.error] || MIC_ERR.stopped; }
+      else if (ev.text != null) { delete status.dataset.err; heard = heardWords(ev.text); heardEl.textContent = ev.text.split(/\s+/).slice(-5).join(' '); apply(); }
+    });
+    setMic(true); delete status.dataset.err; status.textContent = 'Starting the microphone…';
+  };
+  peekBtn.onclick = () => {
+    if (finished || shown >= plan.n) return;
+    peeked.add(shown); const w = shown; let j = minTok; while (j < plan.toks.length && plan.toks[j].a <= w) j++;
+    minTok = Math.max(minTok, j); apply();
+  };
+  paint();
+  const el = h('div', { class: 'recite' }, pas, h('div', { class: 'microw' }, peekBtn, btn, count), status, heardEl);
+  return { el, result };
 }
 
 function buildSession(extra) {
@@ -288,22 +436,22 @@ function sessionShell(ses, body, ids, stepNo) {
       h('button', { class: 'iconbtn', 'aria-label': 'Close and keep progress', onclick: closeOverlay }, icon('x')),
       h('div', { class: 'bar', role: 'progressbar', 'aria-valuenow': ses.idx, 'aria-valuemax': total }, h('i', { style: `width:${Math.round(100 * ses.idx / Math.max(1, total))}%` })),
       ids ? h('button', { class: 'iconbtn' + (saved ? ' on' : ''), 'aria-label': 'Save an ayah', onclick: () => { player.stop(); pickAyah(ids, i => saveSheet(i, () => runSession(ses))); } }, icon('bookmark')) : null),
-    stepNo ? h('div', { class: 'steps', 'aria-label': `Step ${stepNo} of 5` }, [1, 2, 3, 4, 5].map(n => h('i', { class: n <= stepNo ? 'on' : '' }))) : null,
+    stepNo ? h('div', { class: 'steps', 'aria-label': `Step ${stepNo} of 4` }, [1, 2, 3, 4].map(n => h('i', { class: n <= stepNo ? 'on' : '' }))) : null,
     ids ? h('div', { class: 'meta' }, h('span', {}, refRange(ids)), h('span', {}, whereRange(ids))) : null,
     body);
 }
 function runSession(ses) {
-  player.stop();
+  player.stop(); mic.stop();
   if (ses.idx >= ses.items.length) return finishSession(ses);
   const it = ses.items[ses.idx];
-  if (it.type === 'learn') lesson(ses, it); else if (it.type === 'review') review(ses, it); else testItem(ses, it);
+  if (it.type === 'learn') lesson(ses, it); else if (it.type === 'review') review(ses, it); else if (it.type === 'free') freeItem(ses, it); else testItem(ses, it);
 }
 const nextItem = ses => { ses.idx++; markDay(); runSession(ses); };
 
 function lesson(ses, it) {
   const ids = it.ids, many = ids.length > 1, nWords = ids.reduce((a, i) => a + C.words(Q.text[i]).length, 0);
   const st = it.st = it.st || { step: 1, listens: 0, reads: 0, hide: 1, off: Math.floor(Math.random() * 3), retry: false, revealed: false, repeat: S.settings.repeat, marks: {} };
-  const go = step => { st.step = step; player.stop(); draw(); $('#overlay').scrollTop = 0; };
+  const go = step => { st.step = step; player.stop(); mic.stop(); draw(); $('#overlay').scrollTop = 0; };
   const skip = to => h('button', { class: 'linkbtn', onclick: () => go(to) }, 'Skip this step');
   const what = many ? `these ${ids.length} ayat` : 'the ayah';
   function draw() {
@@ -327,21 +475,9 @@ function lesson(ses, it) {
       stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, ['Some words hidden', 'More words hidden', 'All words hidden'][st.hide - 1]), h('span', { class: 'muted small' }, `Recite ${what} aloud. Tap a gap to peek.`)), passage(ids, { hide: hid }),
         h('div', { class: 'playrow' }, playBtn(ids, { small: true })));
       actions = [h('button', { class: 'btn wide', onclick: () => { if (st.hide < 3) { st.hide++; draw(); $('#overlay').scrollTop = 0; } else go(4); } }, st.hide < 3 ? 'Hide more' : 'Next'), skip(4)];
-    } else if (st.step === 4) {
-      const parts = many ? ids.map(i => C.words(Q.text[i]).slice(0, 4).join(' ')) : C.tiles(C.words(Q.text[ids[0]]));
-      if (parts.length < 2) return go(5);
-      const built = h('div', { class: 'q sm built', lang: 'ar', dir: 'rtl' });
-      const btnNext = h('button', { class: 'btn wide', hidden: true, onclick: () => go(5) }, 'Next');
-      let pos = 0;
-      const order = parts.map((t, k) => k); do { order.sort(() => Math.random() - 0.5); } while (order.every((v, k) => v === k));
-      const pool = h('div', { class: 'tiles' }, order.map(k => { const b = h('button', { class: 'tile', lang: 'ar' }, parts[k], many ? h('span', { class: 'muted' }, ' …') : null); b.onclick = () => {
-        if (parts[k] === parts[pos]) { b.classList.add('used'); if (many) built.append(Q.text[ids[pos]], ' ', h('span', { class: 'end' }, endMark(Q.num[ids[pos]])), ' '); else built.append(parts[pos], ' '); pos++; if (pos === parts.length) { btnNext.hidden = false; pool.hidden = true; } }
-        else { b.classList.remove('no'); void b.offsetWidth; b.classList.add('no'); } }; return b; }));
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, many ? 'Put the ayat in order' : 'Put it in order'), h('span', { class: 'muted small' }, many ? 'Tap the beginning of each ayah, from first to last.' : 'Tap the parts from the beginning of the ayah.')), built, pool);
-      actions = [btnNext, skip(5)];
     } else {
       const finish = () => {
-        if (ids.some(i => st.marks[i] === 'forgot') && !st.retry) { st.retry = true; st.revealed = false; st.hide = 2; st.marks = {}; toast('No problem. One more pass, then try again.'); return go(3); }
+        if (ids.some(i => st.marks[i] === 'forgot') && !st.retry) { st.retry = true; st.revealed = false; st.hide = 2; st.marks = {}; st.wcls = null; st.heardNote = ''; toast('No problem. One more pass, then try again.'); return go(3); }
         for (const i of ids) {
           const had = S.cards[i];
           S.cards[i] = { ...C.rate(had || null, st.marks[i] || 'solid', TODAY), t: had ? had.t : TODAY };
@@ -350,14 +486,29 @@ function lesson(ses, it) {
         nextItem(ses);
       };
       let content;
-      if (!st.revealed) { content = h('div', { class: 'hidden-box' }, h('div', {}, h('div', {}, refRange(ids)), h('div', { class: 'small' }, whereRange(ids)))); actions = [h('button', { class: 'btn wide', onclick: () => { st.revealed = true; draw(); } }, 'Reveal')]; }
-      else if (many) { const md = markDone(ids, st.marks, finish); content = [markable(ids, st.marks, md.upd), md.hint]; actions = [md.btn]; }
-      else { content = [passage(ids), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = [rateButtons(r => { st.marks[ids[0]] = r === 'solid' ? undefined : r; finish(); })]; }
-      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Recite from memory'), h('span', { class: 'muted small' }, st.revealed ? 'How did it go?' : `Recite ${what} aloud, then check yourself.`)), content);
+      const take = res => { st.revealed = true; st.marks = res.marks; st.wcls = res.wcls; st.heardNote = heardNote(res); draw(); $('#overlay').scrollTop = 0; };
+      const listen = !st.revealed && canRecite();
+      if (listen) { const box = reciteBox(ids, take); content = box.el; actions = [h('button', { class: 'btn ghost wide', onclick: () => { mic.stop(); take(box.result()); } }, 'Reveal')]; }
+      else if (!st.revealed) { needSimple(draw); content = h('div', { class: 'hidden-box' }, h('div', {}, h('div', {}, refRange(ids)), h('div', { class: 'small' }, whereRange(ids)))); actions = [h('button', { class: 'btn wide', onclick: () => { st.revealed = true; draw(); } }, 'Reveal')]; }
+      else if (many) { const md = markDone(ids, st.marks, finish); content = [markable(ids, st.marks, md.upd, st.wcls), md.hint]; actions = [md.btn]; }
+      else { content = [passage(ids, { wcls: st.wcls }), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = [rateButtons(r => { st.marks[ids[0]] = r === 'solid' ? undefined : r; finish(); })]; }
+      stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Recite from memory'), h('span', { class: 'muted small' }, st.revealed ? (st.heardNote || 'How did it go?') : listen ? 'All words are hidden. They appear as you recite.' : `Recite ${what} aloud, then check yourself.`)), content);
     }
     overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], ids, st.step));
   }
   draw();
+}
+// What the mic check found, in one line for the marking screen.
+function heardNote(res, plain) {
+  if (!res.used) return '';
+  if (res.words < res.total) return 'Revealed early.' + (plain ? '' : ' Mark how it went.');
+  return res.mistakes ? `I heard ${plural(res.mistakes, 'mistake')}, underlined below.` + (plain ? '' : ' Change any mark that is wrong.') : 'No mistakes heard.' + (plain ? '' : ' Change a mark if you disagree.');
+}
+// If listening is wanted but the plain text is not on the device yet, fetch it and redraw once.
+let simpleAsked = false;
+function needSimple(redraw) {
+  if (!micWanted() || SIMPLE || simpleAsked || !navigator.onLine) return;
+  simpleAsked = true; loadSimple().then(() => { if (!$('#overlay').hidden) redraw(); }, () => {});
 }
 function rateButtons(cb) {
   return h('div', { class: 'rates' },
@@ -372,7 +523,7 @@ function cueBefore(i) {
     h('div', { class: 'q sm dim center', lang: 'ar', dir: 'rtl' }, w.length > 6 ? h('span', { class: 'muted' }, '… ') : null, tail, ' ', h('span', { class: 'end' }, endMark(Q.num[i - 1]))));
 }
 function review(ses, it) {
-  const ids = it.ids, many = ids.length > 1, marks = {}; let revealed = false, hint = false;
+  const ids = it.ids, many = ids.length > 1; let marks = {}, revealed = false, hint = false, wcls = null, note = '';
   const finish = () => {
     if (!it.retry) {
       for (const i of ids) { S.cards[i] = C.rate(S.cards[i], marks[i] || 'solid', TODAY); dayRec().r = (dayRec().r || 0) + 1; ses.rev++; }
@@ -383,12 +534,16 @@ function review(ses, it) {
   };
   function draw() {
     let content, actions;
-    if (!revealed) {
+    const take = res => { revealed = true; marks = res.marks; wcls = res.wcls; note = heardNote(res); draw(); };
+    const listen = !revealed && canRecite();
+    if (listen) { const box = reciteBox(ids, take); content = box.el; actions = h('button', { class: 'btn ghost wide', onclick: () => { mic.stop(); take(box.result()); } }, 'Reveal'); }
+    else if (!revealed) {
+      needSimple(draw);
       content = h('div', { class: 'hidden-box' }, hint ? h('div', { class: 'q sm center', lang: 'ar', dir: 'rtl' }, C.words(Q.text[ids[0]])[0], h('span', { class: 'muted' }, ' …')) : h('button', { class: 'linkbtn', onclick: () => { hint = true; draw(); } }, 'Show the first word'));
       actions = h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal');
-    } else if (many) { const md = markDone(ids, marks, finish); content = [markable(ids, marks, md.upd), md.hint]; actions = md.btn; }
-    else { content = [passage(ids), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = rateButtons(r => { marks[ids[0]] = r === 'solid' ? undefined : r; finish(); }); }
-    const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, it.retry ? 'Once more' : 'Review'), h('span', { class: 'muted small' }, many ? `Recite ayat ${Q.num[ids[0]]}–${Q.num[ids[ids.length - 1]]} from memory.` : `Recite ayah ${Q.num[ids[0]]} from memory.`)),
+    } else if (many) { const md = markDone(ids, marks, finish); content = [markable(ids, marks, md.upd, wcls), md.hint]; actions = md.btn; }
+    else { content = [passage(ids, { wcls }), h('div', { class: 'playrow' }, playBtn(ids, { small: true }))]; actions = rateButtons(r => { marks[ids[0]] = r === 'solid' ? undefined : r; finish(); }); }
+    const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, it.retry ? 'Once more' : 'Review'), h('span', { class: 'muted small' }, revealed && note ? note : many ? `Recite ayat ${Q.num[ids[0]]}–${Q.num[ids[ids.length - 1]]} from memory.` : `Recite ayah ${Q.num[ids[0]]} from memory.`)),
       revealed ? null : cueBefore(ids[0]), content);
     overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], ids));
   }
@@ -402,6 +557,27 @@ function testItem(ses, it) {
       qText(i, 'center'),
       revealed ? [h('p', { class: 'muted small', style: 'text-align:center' }, 'Next ayah'), qText(nx, 'center'), h('div', { class: 'playrow' }, playBtn(nx, { small: true }))] : h('div', { class: 'hidden-box' }, 'Recite the next ayah aloud'));
     overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, revealed ? rateButtons(act) : h('button', { class: 'btn wide', onclick: () => { revealed = true; draw(); } }, 'Reveal'))], [i]));
+  }
+  draw();
+}
+// Free recitation with the mic: any surah, a few ayat at a time, nothing is graded.
+async function startFree(first) {
+  if (!SR) { toast('This browser cannot listen. Try Chrome on Android.'); return; }
+  if (S.settings.mic === false) { toast('Listening is turned off in Settings.'); return; }
+  try { await loadSimple(); } catch (e) { toast('Connect to the internet once so listening can be set up.'); return; }
+  const s = surahOf(first), list = []; for (let i = first; i < s.start + s.count; i++) list.push(i);
+  runSession({ items: runs(list, blockSize()).map(ids => ({ type: 'free', ids })), idx: 0, newDone: [], rev: 0, kind: 'free', words: 0, mistakes: 0 });
+}
+function freeItem(ses, it) {
+  let res = null;
+  function draw() {
+    let content, actions;
+    if (!res) { const box = reciteBox(it.ids, r => { res = r; draw(); }); content = box.el; actions = [h('button', { class: 'btn ghost wide', onclick: () => { mic.stop(); res = box.result(); draw(); } }, 'Reveal')]; }
+    else { content = passage(it.ids, { wcls: res.wcls }); actions = [h('button', { class: 'btn wide', onclick: () => { ses.words += res.words; ses.mistakes += res.mistakes; ses.idx++; runSession(ses); } }, ses.idx + 1 < ses.items.length ? 'Next ayat' : 'Finish'),
+      ses.idx + 1 < ses.items.length ? h('button', { class: 'linkbtn', onclick: () => { ses.words += res.words; ses.mistakes += res.mistakes; ses.idx = ses.items.length; runSession(ses); } }, 'Stop here') : null]; }
+    const stage = h('div', { class: 'stage' }, h('div', { class: 'prompt' }, h('b', {}, 'Recite'), h('span', { class: 'muted small' }, res ? (heardNote(res, true) || 'Here is the passage.') : 'Practice only. This does not change your reviews.')),
+      res ? null : cueBefore(it.ids[0]), content);
+    overlay(sessionShell(ses, [stage, h('div', { class: 'actions' }, actions)], it.ids));
   }
   draw();
 }
@@ -419,6 +595,7 @@ function finishSession(ses) {
   const motes = h('div', { class: 'motes', 'aria-hidden': 'true' }, Array.from({ length: 14 }, (x, k) => h('i', { style: `left:${6 + k * 6.6}%;animation-delay:${(k % 5) * 0.12}s;bottom:${22 + (k * 37) % 30}%` })));
   const lines = [];
   if (ses.kind === 'test') lines.push(`${ses.score || 0} of ${ses.items.length} solid.`);
+  if (ses.kind === 'free') lines.push(`${plural(ses.words, 'word')} recited` + (ses.mistakes ? `, ${plural(ses.mistakes, 'mistake')} heard.` : ', no mistakes heard.'));
   if (ses.newDone.length) lines.push(`${plural(ses.newDone.length, 'new ayah', 'new ayat')} memorized.`);
   if (ses.rev && ses.kind !== 'test') lines.push(`${plural(ses.rev, 'ayah', 'ayat')} reviewed.`);
   if (g.hasTarget) lines.push(g.finished ? 'Today’s goal is complete.' : `${fmt(g.done)} of ${fmt(g.target)} ${g.unit} today.`);
@@ -544,7 +721,8 @@ function surahSheet(s) {
     h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(v.pct * 100)}%` })),
     h('p', { class: 'small' }, `${v.mem} of ${s.count} memorized` + (v.mem ? ` · ${['', 'new', 'settling', 'good', 'strong'][v.lv]}` : '')),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'known-' + s.n, checked: !!S.known[s.n], onchange: e => { setKnown(s.n, e.target.checked); closeSheet(); render(); toast(e.target.checked ? 'Added to review, spread over two weeks.' : 'Removed from known surahs.'); } }), 'I already know this surah'),
-    h('button', { class: 'btn wide', onclick: () => { closeSheet(); reader(s.n); } }, 'Read'));
+    h('button', { class: 'btn wide', onclick: () => { closeSheet(); reader(s.n); } }, 'Read'),
+    SR ? h('button', { class: 'btn ghost wide', onclick: () => { closeSheet(); startFree(s.start); } }, icon('mic'), 'Recite with the mic') : null);
 }
 function juzSheet(j) {
   const a = Q.juzStart[j], n = Q.juzCount[j], v = levelOf(a, n);
@@ -569,7 +747,8 @@ function ayahSheet(i) {
   openSheet(h('div', { class: 'row between' }, h('h2', {}, ref(i)), h('span', { class: 'muted small' }, where(i))), qText(i, 'sm'),
     h('p', { class: 'small muted' }, c ? `Memorized · ${['', 'new', 'settling', 'good', 'strong'][C.strength(c, TODAY)]} · next review ${c.d <= TODAY ? 'today' : 'in ' + plural(diffDays(TODAY, c.d), 'day')}` : 'Not memorized yet'),
     h('div', { class: 'row' }, playBtn(i, { small: true }), h('button', { class: 'btn ghost grow', onclick: () => { player.stop(); saveSheet(i, () => {}); } }, S.saved.some(x => x.n === i) ? 'Edit saved' : 'Save'),
-      h('button', { class: 'btn grow', onclick: () => { closeSheet(); runSession({ items: [{ type: 'learn', ids: [i] }], idx: 0, newDone: [], rev: 0, kind: 'practice' }); } }, 'Practice')));
+      h('button', { class: 'btn grow', onclick: () => { closeSheet(); runSession({ items: [{ type: 'learn', ids: [i] }], idx: 0, newDone: [], rev: 0, kind: 'practice' }); } }, 'Practice')),
+    SR ? h('button', { class: 'btn ghost wide', onclick: () => { closeSheet(); startFree(i); } }, icon('mic'), 'Recite from here with the mic') : null);
 }
 
 function viewProgress() {
@@ -637,14 +816,16 @@ function settingsSheet() {
       : sel('set-ram', 'In Ramadan (8 Feb to 9 Mar)', [[1.25, 'A quarter more each day'], [1.5, 'Half as much again'], [2, 'Double']], st.ramFactor, v => { st.ramFactor = +v; }),
     sel('set-block', 'Ayat per lesson', [[1, '1 (ayah by ayah)'], [3, '3'], [5, '5'], [10, '10'], [15, '15'], [20, '20']], st.block, v => { st.block = +v; }),
     sel('set-cap', 'Most reviews in a day', [[30, '30'], [60, '60'], [100, '100'], [200, '200']], st.reviewCap, v => { st.reviewCap = +v; }),
+    SR ? h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'set-mic', checked: st.mic !== false, onchange: e => { st.mic = e.target.checked; save(); if (st.mic) loadSimple().catch(() => {}); } }), 'Listen while I recite (microphone)')
+      : h('p', { class: 'small muted' }, 'Listening while you recite is not available in this browser. It works in Chrome on Android.'),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'set-prefetch', checked: st.prefetch, onchange: e => { st.prefetch = e.target.checked; save(); } }), 'Download today’s audio in advance'),
     h('button', { class: 'btn ghost wide', onclick: () => { closeSheet(); knownPicker(() => { $('#overlay').hidden = true; render(); }); } }, 'Surahs I already know'),
     h('h2', {}, 'Backup'), h('p', { class: 'small muted' }, 'Progress is stored on this device only. Export a backup now and then.'),
     h('div', { class: 'row' }, h('button', { class: 'btn ghost grow', onclick: exportBackup }, 'Export'), h('button', { class: 'btn ghost grow', onclick: () => fileIn.click() }, 'Import'), fileIn),
     h('h2', {}, 'Text and audio'),
     h('p', { class: 'small muted' }, `Uthmani text from api.alquran.cloud (edition ${Q.edition}, Tanzil), stored on this device on ${new Date(Q.fetchedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}. ` +
-      (textVerified === true ? 'It matches the reference copy exactly.' : textVerified === false ? 'It differs from the reference copy this app was built with. Download it again, and compare with a printed mushaf if it still differs.' : '') + ' Audio: everyayah.com.'),
-    h('button', { class: 'btn line wide', onclick: async () => { try { await idb.set('quran', null); } catch (e) { /* ignore */ } location.reload(); } }, 'Download the text again'));
+      (textVerified === true ? 'It matches the reference copy exactly.' : textVerified === false ? 'It differs from the reference copy this app was built with. Download it again, and compare with a printed mushaf if it still differs.' : '') + ' Audio: everyayah.com. For listening, a plain-spelling copy from the same source (quran-simple-clean) is compared with what your phone hears. It is never shown.'),
+    h('button', { class: 'btn line wide', onclick: async () => { try { await idb.set('quran', null); await idb.set('simple', null); } catch (e) { /* ignore */ } location.reload(); } }, 'Download the text again'));
 }
 function exportBackup() {
   const data = JSON.stringify({ app: 'wird', v: 1, exported: new Date().toISOString(), state: S });
@@ -692,6 +873,7 @@ async function boot() {
     }
     if (!Q.pageStart) C.indexQuran(Q);
     ORDER = C.learnOrder(Q); verifyText();
+    if (micWanted()) loadSimple().catch(() => {});
     startDay();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     window.addEventListener('hashchange', route);

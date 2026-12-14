@@ -19,6 +19,12 @@ http://localhost:8000.
 - Text: `https://api.alquran.cloud/v1/quran/quran-uthmani` (Tanzil Uthmani text).
   The app never contains or edits Quran text. It checks 114 surahs, 6236 ayat and
   604 pages on download, and compares a fingerprint with the copy it was built against.
+- Listening: when you recite into the microphone, the phone's own speech recognition
+  writes what it hears, and the app compares that with a plain-spelling copy of the same
+  text (`quran-simple-clean`, same source). That copy is never shown; the page always
+  shows the Uthmani text. Works in Chrome on Android with an internet connection.
+  Phone speech recognition is not trained on Quran recitation, so treat its marks as a
+  helper and correct them when it mishears.
 - Audio: Mahmoud Khalil Al-Husary from everyayah.com.
 - Fonts: Amiri Quran and Readex Pro (SIL Open Font License).
 
